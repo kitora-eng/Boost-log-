@@ -306,6 +306,14 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
   </section>
 
   <section class="panel">
+    <h2>Synchroniser avec Ballchasing</h2>
+    <p class="hint">Récupère tes derniers matchs depuis Ballchasing grâce à ton relais Cloudflare. Seuls les replays envoyés sur Ballchasing apparaissent, en 1v1, 2v2 et 3v3. Le MMR n'est pas fourni. Cette fonction marche depuis l'adresse GitHub du site.</p>
+    <div class="field"><label class="lbl" for="relay">Adresse du relais</label><input id="relay" type="url" placeholder="https://boost-relais.ton-compte.workers.dev" autocomplete="off" spellcheck="false"></div>
+    <div class="row"><button class="btn primary" type="button" id="btn-sync">Synchroniser</button></div>
+    <p class="msg" id="sync-msg" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="panel">
     <h2>Données</h2>
     <p class="hint">Tes matchs sont gardés dans ce navigateur, pas ailleurs. Copie l'export pour les sauvegarder ou les passer sur un autre appareil.</p>
     <textarea id="io" aria-label="Export ou import JSON" spellcheck="false" placeholder="Colle ici un export Boost Log pour l'importer"></textarea>
@@ -323,7 +331,7 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
   var PL = ['1v1', '2v2', '3v3'];
   var PLN = { '1v1': 'Duel 1v1', '2v2': 'Double 2v2', '3v3': 'Standard 3v3' };
   var PLC = { '1v1': 'c1', '2v2': 'c2', '3v3': 'c3' };
-  var state = { player: '', matches: [], demo: false, banner: null };
+  var state = { player: '', matches: [], demo: false, banner: null, relay: '' };
   var TIERS = [
     { n: 0, name: 'Recrue' }, { n: 10, name: 'Pilote' }, { n: 25, name: 'Attaquant' }, { n: 50, name: 'Vétéran' },
     { n: 100, name: 'Champion' }, { n: 250, name: 'Grand Champion' }, { n: 500, name: 'Légende Supersonic' }
@@ -376,10 +384,10 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
     if (raw) {
       try {
         var d = JSON.parse(raw);
-        if (d && Array.isArray(d.matches)) { state = { player: String(d.player || ''), matches: d.matches, demo: !!d.demo, banner: d.banner == null ? null : Number(d.banner) }; return; }
+        if (d && Array.isArray(d.matches)) { state = { player: String(d.player || ''), matches: d.matches, demo: !!d.demo, banner: d.banner == null ? null : Number(d.banner), relay: String(d.relay || '') }; return; }
       } catch (e) { /* données illisibles: on repart des exemples */ }
     }
-    state = { player: '', matches: demoData(), demo: true, banner: null };
+    state = { player: '', matches: demoData(), demo: true, banner: null, relay: '' };
   }
   function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* stockage indisponible */ } }
 
@@ -663,25 +671,77 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
     } catch (err) { fallback(); }
   });
 
+  function plural(n, one, many) { return n + ' ' + (n > 1 ? many : one); }
+
+  function absorb(arr) {
+    var have = {};
+    state.matches.forEach(function (m) { if (m.bc) have[m.bc] = true; });
+    var ok = [], dup = 0;
+    arr.forEach(function (m) {
+      if (!m || PL.indexOf(m.pl) < 0 || !/^\d{4}-\d{2}-\d{2}$/.test(String(m.date))) return;
+      var f = ['score', 'goals', 'assists', 'saves', 'shots'].every(function (k) { return isFinite(Number(m[k])) && Number(m[k]) >= 0; });
+      if (!f) return;
+      var bc = m.bc ? String(m.bc).slice(0, 64) : null;
+      if (bc && have[bc]) { dup++; return; }
+      if (bc) have[bc] = true;
+      ok.push({ id: 0, date: m.date, pl: m.pl, win: !!m.win, score: Number(m.score), goals: Number(m.goals), assists: Number(m.assists), saves: Number(m.saves), shots: Number(m.shots), mvp: !!m.mvp, mmr: m.mmr == null || m.mmr === '' ? null : Number(m.mmr), bc: bc });
+    });
+    if (ok.length) {
+      leaveDemo();
+      var id = nextId();
+      ok.forEach(function (m) { m.id = id++; state.matches.push(m); });
+      save(); go(render);
+    }
+    return { added: ok.length, dup: dup, skipped: arr.length - ok.length - dup };
+  }
+
   $('btn-import').addEventListener('click', function () {
     var data;
     try { data = JSON.parse($('io').value); } catch (err) { say('Ce texte n\'est pas un export valide.'); return; }
     var arr = Array.isArray(data) ? data : (data && data.matches);
     if (!Array.isArray(arr)) { say('Aucun match trouvé dans ce texte.'); return; }
-    var ok = [];
-    arr.forEach(function (m) {
-      if (!m || PL.indexOf(m.pl) < 0 || !/^\d{4}-\d{2}-\d{2}$/.test(String(m.date))) return;
-      var f = ['score', 'goals', 'assists', 'saves', 'shots'].every(function (k) { return isFinite(Number(m[k])) && Number(m[k]) >= 0; });
-      if (!f) return;
-      ok.push({ id: 0, date: m.date, pl: m.pl, win: !!m.win, score: Number(m.score), goals: Number(m.goals), assists: Number(m.assists), saves: Number(m.saves), shots: Number(m.shots), mvp: !!m.mvp, mmr: m.mmr == null || m.mmr === '' ? null : Number(m.mmr) });
-    });
-    if (!ok.length) { say('Aucun match valide à importer.'); return; }
-    leaveDemo();
-    var id = nextId();
-    ok.forEach(function (m) { m.id = id++; state.matches.push(m); });
-    if (!Array.isArray(data) && data.player && !state.player) { state.player = String(data.player).slice(0, 24); $('player').value = state.player; }
-    save(); render(); $('io').value = '';
-    say(ok.length + ' match' + (ok.length > 1 ? 's importés' : ' importé') + (ok.length < arr.length ? ' (' + (arr.length - ok.length) + ' ignorés).' : '.'));
+    var r = absorb(arr);
+    if (!r.added && !r.dup) { say('Aucun match valide à importer.'); return; }
+    if (!Array.isArray(data) && data.player && !state.player) { state.player = String(data.player).slice(0, 24); $('player').value = state.player; save(); }
+    $('io').value = '';
+    say(plural(r.added, 'match importé', 'matchs importés') + (r.dup ? ', ' + plural(r.dup, 'déjà présent', 'déjà présents') : '') + (r.skipped ? ' (' + r.skipped + ' ignorés)' : '') + '.');
+  });
+
+  var syncing = false;
+  $('relay').addEventListener('input', function () { state.relay = $('relay').value.trim(); save(); });
+  $('btn-sync').addEventListener('click', function () {
+    if (syncing) return;
+    var out = $('sync-msg'), btn = $('btn-sync');
+    var base = ($('relay').value || '').trim().replace(/\/+$/, ''), name = (state.player || '').trim();
+    function note(t) { out.textContent = t; }
+    if (!/^https:\/\//i.test(base)) { note('Colle d\'abord l\'adresse de ton relais, elle commence par https://.'); return; }
+    if (!name) { note('Renseigne ton pseudo en haut de la page, tel qu\'il apparaît sur Ballchasing.'); return; }
+    var since = '';
+    state.matches.forEach(function (m) { if (m.bc && m.date > since) since = m.date; });
+    var url = base + '/matches?player=' + encodeURIComponent(name) + (since ? '&since=' + since : '');
+    syncing = true; btn.disabled = true; btn.textContent = 'Synchronisation…';
+    note('Lecture des matchs sur Ballchasing, cela peut prendre une demi-minute.');
+    fetch(url).then(function (r) {
+      return r.json().then(function (j) { return { ok: r.ok, j: j }; });
+    }).then(function (x) {
+      if (!x.ok) throw new Error((x.j && x.j.error) || 'Le relais a répondu avec une erreur.');
+      var list = Array.isArray(x.j.matches) ? x.j.matches : [], r = absorb(list), info = x.j.info || {};
+      var txt;
+      if (r.added) {
+        txt = plural(r.added, 'nouveau match ajouté', 'nouveaux matchs ajoutés') + (r.dup ? ', ' + plural(r.dup, 'déjà présent', 'déjà présents') : '') + '.';
+      } else if (r.dup) {
+        txt = 'Rien de nouveau : tes matchs sont déjà à jour.';
+      } else if (info.listed === 0) {
+        txt = 'Ballchasing ne trouve aucun replay pour « ' + name + ' ». Vérifie l\'orthographe exacte du pseudo et que tes replays sont envoyés sur Ballchasing.';
+      } else {
+        txt = 'Aucun match utilisable trouvé (seuls le 1v1, le 2v2 et le 3v3 sont lus).';
+      }
+      if (x.j.truncated) txt += ' Seuls les ' + x.j.limit + ' plus récents ont été lus.';
+      note(txt);
+    }).catch(function (e) {
+      var m = e && e.message;
+      note(m && m !== 'Failed to fetch' && !/^(NetworkError|Load failed)/.test(m) ? m : 'Impossible de joindre le relais. Vérifie son adresse et ta connexion, et ouvre le site depuis son adresse GitHub.');
+    }).then(function () { syncing = false; btn.disabled = false; btn.textContent = 'Synchroniser'; });
   });
 
   $('btn-reset').addEventListener('click', function () {
@@ -784,6 +844,7 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
 
   load();
   $('player').value = state.player;
+  $('relay').value = state.relay;
   $('f-date').value = today();
   render();
   placeThumb();
