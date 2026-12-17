@@ -60,14 +60,10 @@ async function bc(env, path) {
 }
 
 function mode(r) {
-  const p = String(r.playlist_id || r.match_type || '').toLowerCase();
-  if (p.includes('duel')) return '1v1';
-  if (p.includes('double')) return '2v2';
-  if (p.includes('standard')) return '3v3';
-  if (r.team_size === 1 && !p.includes('hoops')) return '1v1';
-  if (r.team_size === 2 && !p.includes('hoops')) return '2v2';
-  if (r.team_size === 3 && !p.includes('hoops')) return '3v3';
-  return null; // Hoops, Rumble, tournois...
+  const p = String(r.playlist_id || '').toLowerCase();
+  const m = p.match(/^(?:un)?ranked-(?:solo-)?(duels?|doubles|standard)$/);
+  if (!m) return null; // privé, hors ligne, saison, chaos, Hoops, Rumble...
+  return m[1].startsWith('duel') ? '1v1' : m[1] === 'doubles' ? '2v2' : '3v3';
 }
 
 function teamGoals(team) {
@@ -86,20 +82,37 @@ function sinceIso(s) {
   return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-async function matches(env, player, max, since, debug) {
-  let path = '/replays?count=' + max + '&sort-by=replay-date&sort-dir=desc&player-name=' + encodeURIComponent(player);
+async function listReplays(env, nameParam, max, since) {
+  let path = '/replays?count=' + max + '&sort-by=replay-date&sort-dir=desc&player-name=' + encodeURIComponent(nameParam);
   if (since) path += '&replay-date-after=' + encodeURIComponent(since);
   const page = await bc(env, path);
-  const list = (page && page.list) || [];
+  return (page && page.list) || [];
+}
+
+// La liste donne déjà les joueurs de chaque équipe : on écarte les replays sans toi avant les appels de détail.
+function inReplay(item, cible) {
+  const names = [];
+  for (const s of ['blue', 'orange']) {
+    for (const p of ((item[s] && item[s].players) || [])) names.push(String(p.name).toLowerCase());
+  }
+  return names.length === 0 || names.includes(cible);
+}
+
+async function matches(env, player, max, since, debug) {
+  // Entre guillemets, Ballchasing cherche le nom exact. Sans guillemets, tout nom qui contient le mot.
+  const clean = player.replace(/"/g, '');
+  let list = await listReplays(env, '"' + clean + '"', max, since);
+  if (!list.length) list = await listReplays(env, clean, max, since);
 
   const info = { listed: list.length, skippedMode: 0, skippedPlayer: 0, skippedTie: 0 };
   const out = [];
   let raw = null;
-  const cible = player.toLowerCase();
+  const cible = clean.toLowerCase();
 
   for (const item of list) {
     const m = mode(item);
     if (!m) { info.skippedMode++; continue; }
+    if (!inReplay(item, cible)) { info.skippedPlayer++; continue; }
     await sleep(550); // Ballchasing accepte 2 requêtes par seconde
     const r = await bc(env, '/replays/' + encodeURIComponent(item.id));
     if (debug && raw === null) raw = r;
