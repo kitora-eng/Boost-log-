@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>body{margin:0}[hidden]{display:none!important}img{max-width:100%}</style>
 <title>Boost Log</title>
-<meta name="claude:search" content="Boost Log is a Rocket League stats tracker. You add each match you play with a form, then see win rate, averages, an MMR curve, score bars, a table per mode and a match history. It unlocks profile banners as the match count grows and gives short tips. Dark blue interface with orange accents. Also called a game log or stats dashboard.">
+<meta name="claude:search" content="Boost Log is a Rocket League stats tracker. You add each match you play with a form or by dropping .replay files, then see win rate, averages, an MMR curve, score bars, a table per mode and a match history. It unlocks profile banners as the match count grows and gives short tips. Dark blue interface with orange accents. Also called a game log or stats dashboard.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Rajdhani:wght@500;600;700&display=swap">
 <style>
@@ -208,6 +208,14 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
   @keyframes flash { from { background: rgba(255, 138, 61, .32); } to { background: rgba(255, 138, 61, 0); } }
   @keyframes fall { to { transform: translate(var(--dx), 105vh) rotate(var(--r)); } }
 }
+
+/* Zone de dépôt des replays */
+.drop { border: 2px dashed var(--line); border-radius: 6px; padding: 22px 16px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; background: var(--surface2); }
+.drop.over { border-color: var(--orange); background: color-mix(in srgb, var(--orange) 14%, var(--surface2)); }
+.drop .big { font-family: var(--font-display); font-size: 1.25rem; font-weight: 700; letter-spacing: .04em; }
+.drop .hint { max-width: 56ch; }
+.visually-hidden { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+@media (prefers-reduced-motion: no-preference) { .drop { transition: border-color .15s, background-color .15s, transform .15s; } .drop.over { transform: scale(1.01); } }
 </style>
 
 </head>
@@ -274,6 +282,17 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
         <tbody id="pltable"></tbody>
       </table>
     </div>
+  </section>
+
+  <section class="panel" id="rp-panel">
+    <h2>Importer des replays</h2>
+    <div class="drop" id="drop">
+      <span class="big" id="drop-title">Glisse tes fichiers .replay ici</span>
+      <button class="btn primary" type="button" id="rp-pick">Choisir des replays</button>
+      <input class="visually-hidden" id="rp-file" type="file" accept=".replay" multiple tabindex="-1" aria-label="Choisir des fichiers replay">
+      <p class="hint">Tu peux en déposer plusieurs d'un coup. Sur PC, ils sont dans Documents\My Games\Rocket League\TAGame\Demos. Les fichiers restent dans ton navigateur, rien n'est envoyé. Le replay ne contient pas le MMR : ajoute-le à la main si tu veux la courbe.</p>
+    </div>
+    <p class="msg" id="rp-msg" role="status" aria-live="polite"></p>
   </section>
 
   <section class="panel">
@@ -699,6 +718,142 @@ svg .pulse { fill: none; stroke-width: 2; opacity: .35; }
     $('io').value = '';
     say(plural(r.added, 'match importé', 'matchs importés') + (r.dup ? ', ' + plural(r.dup, 'déjà présent', 'déjà présents') : '') + (r.skipped ? ' (' + r.skipped + ' ignorés)' : '') + '.');
   });
+
+  /* ---- Lecture de l'en-tête d'un fichier .replay (la partie non compressée) ---- */
+  function parseReplay(buf) {
+    var dv = new DataView(buf), u8 = new Uint8Array(buf), p = 0, end = buf.byteLength;
+    function need(n) { if (n < 0 || p + n > end) throw new Error('fin de fichier'); }
+    function i32() { need(4); var v = dv.getInt32(p, true); p += 4; return v; }
+    function str() {
+      var n = i32(), s = '', i;
+      if (n === 0) return '';
+      if (n > 4096 || n < -4096) throw new Error('texte invalide');
+      if (n > 0) { need(n); for (i = 0; i < n - 1; i++) s += String.fromCharCode(u8[p + i]); p += n; }
+      else { n = -n; need(n * 2); for (i = 0; i < n - 1; i++) s += String.fromCharCode(dv.getUint16(p + i * 2, true)); p += n * 2; }
+      return s;
+    }
+    function props() {
+      var o = {};
+      for (;;) {
+        var name = str();
+        if (name === 'None' || name === '') break;
+        var type = str(), size = i32(); i32();
+        o[name] = value(type, size);
+      }
+      return o;
+    }
+    function value(type, size) {
+      var n, arr, v;
+      switch (type) {
+        case 'IntProperty': return i32();
+        case 'FloatProperty': need(4); v = dv.getFloat32(p, true); p += 4; return v;
+        case 'StrProperty': case 'NameProperty': return str();
+        case 'BoolProperty': need(1); return u8[p++] !== 0;
+        case 'QWordProperty': need(8); p += 8; return null;
+        case 'ByteProperty': v = str(); return v === 'None' ? (need(1), u8[p++]) : str();
+        case 'ArrayProperty':
+          n = i32(); if (n < 0 || n > 2000) throw new Error('liste invalide');
+          arr = []; while (n-- > 0) arr.push(props());
+          return arr;
+        default: need(size); p += size; return null;
+      }
+    }
+    var headerSize = i32(); i32();
+    if (headerSize < 16 || 8 + headerSize > end) throw new Error('en-tête incomplet');
+    end = 8 + headerSize;
+    var engine = i32(), lic = i32();
+    if (engine >= 868 && lic >= 18) i32();
+    if (str().indexOf('Replay') < 0) throw new Error('pas un replay');
+    return props();
+  }
+
+  function replayToMatch(h, pseudo, fallbackDate) {
+    var stats = h.PlayerStats;
+    if (!Array.isArray(stats) || !stats.length) return { err: 'ce replay ne contient pas de statistiques de joueurs' };
+    if (h.MatchType && h.MatchType !== 'Online') return { err: 'ce n\'est pas un match en ligne' };
+    var size = h.TeamSize, pl = size === 1 ? '1v1' : size === 2 ? '2v2' : size === 3 ? '3v3' : null;
+    if (!pl) return { err: 'mode de jeu non géré (seuls 1v1, 2v2 et 3v3 le sont)' };
+    var name = String(pseudo || h.PlayerName || '').trim().toLowerCase(), me = null;
+    stats.forEach(function (s) { if (String(s.Name || '').trim().toLowerCase() === name) me = s; });
+    if (!me) return { err: 'ton pseudo n\'est pas dans ce replay' };
+    var t0 = h.Team0Score, t1 = h.Team1Score;
+    if (t0 == null && t1 == null) {
+      t0 = 0; t1 = 0;
+      stats.forEach(function (s) { if ((s.Team | 0) === 0) t0 += s.Goals | 0; else t1 += s.Goals | 0; });
+    }
+    t0 = t0 | 0; t1 = t1 | 0;
+    if (t0 === t1) return { err: 'match sans vainqueur' };
+    var team = me.Team | 0, win = team === 0 ? t0 > t1 : t1 > t0;
+    var best = 0; stats.forEach(function (s) { best = Math.max(best, s.Score | 0); });
+    var d = /(\d{4})-(\d{2})-(\d{2})/.exec(String(h.Date || ''));
+    var date = d ? d[1] + '-' + d[2] + '-' + d[3] : fallbackDate;
+    var m = { date: date, pl: pl, win: win, score: me.Score | 0, goals: me.Goals | 0, assists: me.Assists | 0, saves: me.Saves | 0, shots: me.Shots | 0, mvp: win && (me.Score | 0) >= best, mmr: null };
+    m.bc = 'rp:' + (h.Id ? String(h.Id) : [date, t0, t1, m.score, m.goals, m.saves].join('-'));
+    return { m: m, name: String(me.Name) };
+  }
+
+  var rpTimer = null;
+  function rpSay(t) { var el = $('rp-msg'); el.textContent = t; clearTimeout(rpTimer); rpTimer = setTimeout(function () { el.textContent = ''; }, 9000); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  function readReplay(file) {
+    return new Promise(function (resolve) {
+      var r = new FileReader();
+      r.onload = function () {
+        var d = new Date(file.lastModified || Date.now());
+        var fb = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+        try { resolve(replayToMatch(parseReplay(r.result), state.player.trim(), fb)); }
+        catch (e) { resolve({ err: 'fichier illisible' }); }
+      };
+      r.onerror = function () { resolve({ err: 'fichier illisible' }); };
+      r.readAsArrayBuffer(file.slice(0, 1048576));
+    });
+  }
+
+  function handleReplays(files) {
+    var list = Array.prototype.filter.call(files, function (f) { return /\.replay$/i.test(f.name); });
+    var other = files.length - list.length;
+    if (!list.length) { rpSay('Dépose des fichiers qui finissent par .replay.'); return; }
+    rpSay('Lecture de ' + plural(list.length, 'replay', 'replays') + '…');
+    Promise.all(list.map(readReplay)).then(function (res) {
+      var good = res.filter(function (x) { return x.m; });
+      var bad = res.filter(function (x) { return !x.m; });
+      if (!state.player.trim() && good.length) {
+        state.player = good[0].name.slice(0, 24); $('player').value = state.player; save(); renderProfile();
+      }
+      var r = good.length ? absorb(good.map(function (x) { return x.m; })) : { added: 0, dup: 0, skipped: 0 };
+      var parts = [];
+      if (r.added) parts.push(plural(r.added, 'match ajouté', 'matchs ajoutés'));
+      if (r.dup) parts.push(plural(r.dup, 'déjà présent', 'déjà présents'));
+      var skipped = bad.length + r.skipped + other;
+      if (skipped) {
+        var seen = [];
+        bad.forEach(function (x) { if (seen.indexOf(x.err) < 0) seen.push(x.err); });
+        if (other) seen.push('fichier qui n\'est pas un .replay');
+        var why = seen.length ? seen.join(' ; ') : 'fichier ignoré';
+        parts.push(plural(skipped, 'ignoré', 'ignorés') + ' (' + why + ')');
+      }
+      rpSay(parts.join(', ') + '.');
+    });
+  }
+
+  (function () {
+    var drop = $('drop'), depth = 0;
+    function hasFiles(e) { return e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0; }
+    window.addEventListener('dragenter', function (e) { if (!hasFiles(e)) return; e.preventDefault(); depth++; drop.classList.add('over'); });
+    window.addEventListener('dragover', function (e) { if (!hasFiles(e)) return; e.preventDefault(); });
+    window.addEventListener('dragleave', function (e) { if (!hasFiles(e)) return; depth = Math.max(0, depth - 1); if (!depth) drop.classList.remove('over'); });
+    window.addEventListener('drop', function (e) {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); depth = 0; drop.classList.remove('over');
+      if (e.dataTransfer.files && e.dataTransfer.files.length) {
+        $('rp-panel').scrollIntoView({ block: 'nearest', behavior: calm() ? 'auto' : 'smooth' });
+        handleReplays(e.dataTransfer.files);
+      }
+    });
+    $('rp-pick').addEventListener('click', function () { $('rp-file').click(); });
+    $('rp-file').addEventListener('change', function () { if (this.files.length) handleReplays(this.files); this.value = ''; });
+  })();
 
   $('btn-reset').addEventListener('click', function () {
     var b = $('btn-reset');
